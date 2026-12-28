@@ -1,6 +1,6 @@
 # quick-land
 
-Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux it only works on X11. quick-land makes it work on Wayland.
+Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux, Anthropic only supports it on X11 for now. quick-land makes it work on Wayland compositors like MangoWC and sway.
 
 It's a small Rust program that starts Claude Desktop for you and sits between it and XWayland. The app itself isn't patched or modified.
 
@@ -15,8 +15,12 @@ quick-land run
 | Compositor | State |
 |---|---|
 | MangoWC | Works. It's the one I use. |
-| Hyprland, Sway, River, Niri, Labwc, Wayfire | Not tried yet. If `quick-land doctor` passes, it should work. |
+| sway, labwc | Passes my tests, with simulated keys and not real dictation. |
+| Hyprland, River, Wayfire | Not tried yet. They have the same protocols, so it should work. |
+| niri | Doesn't work yet. The dictation window takes focus and cancels the dictation. |
 | GNOME, KDE, COSMIC | Not tried yet. They're missing some of the protocols, so expect problems. |
+
+[claude-desktop-extra](https://github.com/patrickjaja/claude-desktop-extra) also has Quick Write on sway, Hyprland, Wayfire, KDE and GNOME. It's a repackaged Claude Desktop with patches, and quick-land leaves the app alone.
 
 If you try it somewhere else, open an issue with the output of `quick-land doctor` and tell me how it went, even if it just worked.
 
@@ -24,7 +28,7 @@ If you try it somewhere else, open an issue with the output of `quick-land docto
 
 - Claude Desktop for Linux, 19.28495.0 or newer.
 - Rust 1.88 or newer to build it.
-- Read access to your keyboard, because Wayland has no global hold key. Usually that's `sudo usermod -aG input $USER` and logging in again. Any program you run can then read the keyboard too, so think about whether you're fine with that.
+- Read access to your keyboard, because that's how it knows you're holding the key. Usually that's `sudo usermod -aG input $USER` and logging in again. Any program you run can then read the keyboard too, so think about whether you're fine with that.
 - Accessibility turned on, since that's how Quick Write finds the text field.
 
   ```sh
@@ -67,7 +71,7 @@ quick-land reads key presses from `/dev/input` and passes them to Claude Desktop
 
 - If it says "Copied" and types nothing, Quick Write couldn't find a text field, usually because the app has accessibility off. The text is on your clipboard. Chromium and Electron apps usually work after you start them with `--force-renderer-accessibility`.
 - If holding the key does nothing, run `quick-land doctor`. Most of the time your user isn't in the `input` group yet.
-- Cancelling with Esc also sends Esc to the app underneath, because Wayland has no way to swallow a key globally.
+- Cancelling with Esc also sends Esc to the app underneath. quick-land only listens to the keyboard and can't stop a key from getting there.
 - For anything else, run `quick-land run --replace -v` and put the log in an issue. It has window titles in it, so read it before you paste it.
 
 ## License
