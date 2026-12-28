@@ -12,10 +12,16 @@
 //! wlroots gives a focusable override-redirect window the Wayland keyboard focus but refuses it
 //! the X11 input focus, so its keys would go nowhere. It does tolerate keyboard grabs, which is
 //! how X11 menus work. While a card is open we hold such a grab and pass the key events on.
+//!
+//! niri has no XWayland of its own. xwayland-satellite turns the HUD into a normal Wayland window
+//! there, so it gets the app id [`APP_ID`] for a window rule to match, and a card is focused
+//! through its toplevel.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
@@ -28,11 +34,16 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::state::SharedState;
+
 /// How long to wait for an activation request before showing the HUD as a passive overlay.
 const ACTIVATION_GRACE: Duration = Duration::from_millis(40);
 
 /// Map and activation requests travel over different connections, so they can swap places.
 const EARLY_ACTIVATION: Duration = Duration::from_millis(250);
+
+/// `WM_CLASS` of the HUD, which becomes its Wayland app id where it has one.
+pub const APP_ID: &str = "quick-land-hud";
 
 const SHAPE_RECTANGLES: u8 = 1;
 const SHAPE_MASK: u8 = 2;
@@ -72,10 +83,11 @@ pub struct Huds {
     focusable: Atom,
     windows: Mutex<HashMap<u32, Hud>>,
     generation: Mutex<u32>,
+    shared: Arc<SharedState>,
 }
 
 impl Huds {
-    pub fn connect(display: &str) -> Result<Arc<Self>> {
+    pub fn connect(display: &str, shared: Arc<SharedState>) -> Result<Arc<Self>> {
         let (conn, screen) =
             RustConnection::connect(Some(display)).context("could not reach XWayland")?;
         let atom = |name: &str| -> Result<Atom> {
@@ -90,6 +102,7 @@ impl Huds {
             conn,
             windows: Mutex::default(),
             generation: Mutex::default(),
+            shared,
         });
         let this = Arc::clone(&huds);
         std::thread::Builder::new()
@@ -302,6 +315,9 @@ impl Huds {
         } else {
             self.passive
         };
+        self.shared
+            .card_wants_focus
+            .store(focusable, Ordering::Relaxed);
         let run = || -> Result<()> {
             self.conn.change_window_attributes(
                 wid,
@@ -316,6 +332,13 @@ impl Huds {
                 self.window_type,
                 AtomEnum::ATOM,
                 &[kind],
+            )?;
+            self.conn.change_property8(
+                PropMode::REPLACE,
+                wid,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                format!("{APP_ID}\0{APP_ID}\0").as_bytes(),
             )?;
             self.conn.map_window(wid)?;
             self.conn.flush()?;

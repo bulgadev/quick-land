@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -462,9 +463,21 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandApp {
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
-                if let Some(info) = state.toplevels.get(&id)
-                    && info.activated
-                {
+                let Some(info) = state.toplevels.get(&id) else {
+                    return;
+                };
+                if info.app_id == crate::hud::APP_ID {
+                    // Never the window being dictated into. Only a card asks for focus.
+                    if !info.activated
+                        && let Some(seat) = &state.seat
+                        && state.shared.card_wants_focus.swap(false, Ordering::Relaxed)
+                    {
+                        debug!("focusing the Quick Write card");
+                        info.handle.activate(seat);
+                    }
+                    return;
+                }
+                if info.activated {
                     let moved = state.shared.update_active_from_toplevel(
                         info.serial,
                         &info.app_id,

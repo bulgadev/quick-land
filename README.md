@@ -1,6 +1,6 @@
 # quick-land
 
-Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux, Anthropic only supports it on X11 for now. quick-land makes it work on Wayland compositors like MangoWC and sway.
+Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux, Anthropic only supports it on X11 for now. quick-land makes it work on Wayland compositors like MangoWC, sway and niri.
 
 It's a small Rust program that starts Claude Desktop for you and sits between it and XWayland. The app itself isn't patched or modified.
 
@@ -15,9 +15,8 @@ quick-land run
 | Compositor | State |
 |---|---|
 | MangoWC | Works. It's the one I use. |
-| sway, labwc | Passes my tests, with simulated keys and not real dictation. |
+| sway, labwc, niri | Passes my tests, with simulated keys and not real dictation. niri needs [a window rule](#niri). |
 | Hyprland, River, Wayfire | Not tried yet. They have the same protocols, so it should work. |
-| niri | Doesn't work yet. The dictation window takes focus and cancels the dictation. |
 | GNOME, KDE, COSMIC | Not tried yet. They're missing some of the protocols, so expect problems. |
 
 [claude-desktop-extra](https://github.com/patrickjaja/claude-desktop-extra) also has Quick Write on sway, Hyprland, Wayfire, KDE and GNOME. It's a repackaged Claude Desktop with patches, and quick-land leaves the app alone.
@@ -42,6 +41,23 @@ If you try it somewhere else, open an issue with the output of `quick-land docto
 In Claude, go to Settings, Desktop app, Quick write and turn on Dictate anywhere. Then click on a text field, hold right Ctrl, talk, and let go.
 
 To make the normal Claude icon in your app menu go through quick-land, run `quick-land install-desktop`. `quick-land uninstall-desktop` puts it back.
+
+### niri
+
+niri would open the dictation window as a normal, focused window, and that cancels the dictation. Add this to `~/.config/niri/config.kdl`. You also need `xwayland-satellite`, which niri uses for X11 apps.
+
+```kdl
+window-rule {
+    match app-id="^quick-land-hud$"
+    open-floating true
+    open-focused false
+    default-floating-position x=0 y=20 relative-to="bottom"
+    draw-border-with-background false
+    focus-ring { off; }
+    border { off; }
+    shadow { off; }
+}
+```
 
 ## How it works
 

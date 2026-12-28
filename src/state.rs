@@ -177,6 +177,8 @@ pub struct SharedState {
     pub pid_wanted: tokio::sync::Notify,
     /// Set once the compositor reports toplevels; AT-SPI2 then only refines PID and bounds.
     pub has_toplevels: AtomicBool,
+    /// A Quick Write card was just shown and should get the keyboard
+    pub card_wants_focus: AtomicBool,
     pub screen: RwLock<ScreenGeometry>,
     pub keymap_bits: RwLock<[u8; 32]>,
     pub modifier_mask: AtomicU16,
@@ -196,6 +198,7 @@ impl SharedState {
             hints: Mutex::new(PidHints::default()),
             pid_wanted: tokio::sync::Notify::new(),
             has_toplevels: AtomicBool::new(false),
+            card_wants_focus: AtomicBool::new(false),
             screen: RwLock::new(ScreenGeometry::default()),
             keymap_bits: RwLock::new([0u8; 32]),
             modifier_mask: AtomicU16::new(0),

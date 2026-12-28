@@ -61,13 +61,14 @@ impl X11ProxyServer {
             upstream = %upstream_display,
             "X11 transparent proxy listening"
         );
+        let huds = Huds::connect(upstream_display, Arc::clone(&shared))?;
         Ok(Self {
             display_num: socket.display_num,
             socket,
             upstream_socket,
             shared,
             atoms: Arc::default(),
-            huds: Huds::connect(upstream_display)?,
+            huds,
             next_cid: AtomicU32::new(1),
         })
     }

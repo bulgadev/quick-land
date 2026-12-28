@@ -1,9 +1,45 @@
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
+
+/// Keeps the dictation window from being tiled, focused or decorated.
+const NIRI_RULE: &str = r#"window-rule {
+    match app-id="^quick-land-hud$"
+    open-floating true
+    open-focused false
+    default-floating-position x=0 y=20 relative-to="bottom"
+    draw-border-with-background false
+    focus-ring { off; }
+    border { off; }
+    shadow { off; }
+}
+"#;
+
+/// Looks through every `.kdl` file next to the config, since it can include others.
+fn niri_rule_present() -> bool {
+    let config = std::env::var_os("NIRI_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            Some(base.join("niri/config.kdl"))
+        });
+    let Some(dir) = config.as_deref().and_then(Path::parent) else {
+        return false;
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "kdl"))
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .any(|text| text.contains(crate::hud::APP_ID))
+}
 
 struct ProbeGlobals {
     found: Vec<String>,
@@ -130,6 +166,20 @@ pub async fn run_doctor() -> i32 {
             "zwlr_foreign_toplevel_manager_v1 unavailable; relying on AT-SPI2 focus tracking",
         );
         warnings += 1;
+    }
+
+    // niri: without a rule the HUD opens as a focused window, which cancels the dictation
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        if niri_rule_present() {
+            ok("niri window rule", "found");
+        } else {
+            fail(
+                "niri window rule",
+                "missing, add this to ~/.config/niri/config.kdl:",
+            );
+            println!("\n{NIRI_RULE}");
+            errors += 1;
+        }
     }
 
     // 5. AT-SPI2 bus
