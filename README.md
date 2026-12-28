@@ -1,6 +1,6 @@
 # quick-land
 
-Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux, Anthropic only supports it on X11 for now. quick-land makes it work on Wayland compositors like MangoWC, sway and niri.
+Quick Write is the part of Claude Desktop where you hold right Ctrl, talk, and the words land in whatever app you're using. On Linux, Anthropic only supports it on X11 for now. quick-land makes it work on Wayland.
 
 It's a small Rust program that starts Claude Desktop for you and sits between it and XWayland. The app itself isn't patched or modified.
 
@@ -12,16 +12,18 @@ quick-land run
 
 ## What works
 
-| Compositor | State |
+| Desktop | State |
 |---|---|
 | MangoWC | Works. It's the one I use. |
-| sway, labwc, niri | Passes my tests, with simulated keys and not real dictation. niri needs [a window rule](#niri). |
-| Hyprland, River, Wayfire | Not tried yet. They have the same protocols, so it should work. |
-| GNOME, KDE, COSMIC | Not tried yet. They're missing some of the protocols, so expect problems. |
+| KDE Plasma 6.8 | Passes my tests. Run `quick-land install-desktop` once, so KWin lets it press Ctrl+V. |
+| GNOME 51 | Passes my tests. GNOME shows its orange sharing icon for a moment when the text goes in. |
+| Hyprland, sway, labwc, Wayfire | Passes my tests. |
+| niri | Passes my tests, but needs [a window rule](#niri). |
+| River, COSMIC | Not tried yet. |
+
+My tests use Claude Desktop's own X11 module with simulated keys and a stand-in for the dictation window. Real dictation has only been used on MangoWC so far, so if you try it somewhere else, open an issue with the output of `quick-land doctor` and tell me how it went, even if it just worked.
 
 [claude-desktop-extra](https://github.com/patrickjaja/claude-desktop-extra) also has Quick Write on sway, Hyprland, Wayfire, KDE and GNOME. It's a repackaged Claude Desktop with patches, and quick-land leaves the app alone.
-
-If you try it somewhere else, open an issue with the output of `quick-land doctor` and tell me how it went, even if it just worked.
 
 ## What you need
 
@@ -70,13 +72,13 @@ Claude Desktop talks to a small X11 proxy. Almost everything goes straight to XW
  quick-land ------------------> XWayland (drawing)
       |
       |-- hold keys       from  /dev/input
-      |-- Ctrl+V          to    zwp_virtual_keyboard_v1 or /dev/uinput
+      |-- Ctrl+V          to    zwp_virtual_keyboard_v1, KWin, GNOME or /dev/uinput
       |-- active window   from  zwlr_foreign_toplevel_manager_v1 and AT-SPI2
-      `-- clipboard       with  zwlr_data_control_v1
+      `-- clipboard       with  ext_data_control_v1 or zwlr_data_control_v1
 ```
 
 - Wayland windows get made-up window ids, above the range real X11 ids use.
-- wlroots doesn't let an unfocused XWayland app touch the clipboard, and Claude is always unfocused while you dictate. So Claude gets its own private clipboard and quick-land copies it to the real one. What you had copied before comes back after each dictation.
+- Most compositors don't let an unfocused XWayland app touch the clipboard, and Claude is always unfocused while you dictate. So Claude gets its own private clipboard and quick-land copies it to the real one. What you had copied before comes back after each dictation.
 - The little dictation window never takes focus. The one you type in does.
 
 ## What it can see

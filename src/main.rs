@@ -1,5 +1,6 @@
 mod atspi_tracker;
 mod clipboard;
+mod data_control;
 mod desktop;
 mod doctor;
 mod evdev_input;

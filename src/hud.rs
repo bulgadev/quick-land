@@ -13,6 +13,10 @@
 //! the X11 input focus, so its keys would go nowhere. It does tolerate keyboard grabs, which is
 //! how X11 menus work. While a card is open we hold such a grab and pass the key events on.
 //!
+//! KWin and Mutter never focus an override-redirect window, so there a card becomes a regular
+//! window for as long as it is open. They place windows where they ask to be, and give the focus
+//! back when it closes. They are recognized by not having the wlroots window list protocol.
+//!
 //! niri has no XWayland of its own. xwayland-satellite turns the HUD into a normal Wayland window
 //! there, so it gets the app id [`APP_ID`] for a window rule to match, and a card is focused
 //! through its toplevel.
@@ -28,8 +32,8 @@ use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, GrabMode,
-    KeyPressEvent, PropMode,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+    GrabMode, KeyPressEvent, PropMode,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -79,6 +83,8 @@ pub struct Huds {
     /// The HUD currently holding the keyboard, if any
     focused: Mutex<Option<u32>>,
     window_type: Atom,
+    active_window: Atom,
+    user_time: Atom,
     passive: Atom,
     focusable: Atom,
     windows: Mutex<HashMap<u32, Hud>>,
@@ -97,6 +103,8 @@ impl Huds {
             root: conn.setup().roots[screen].root,
             focused: Mutex::default(),
             window_type: atom("_NET_WM_WINDOW_TYPE")?,
+            active_window: atom("_NET_ACTIVE_WINDOW")?,
+            user_time: atom("_NET_WM_USER_TIME")?,
             passive: atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")?,
             focusable: atom("_NET_WM_WINDOW_TYPE_NORMAL")?,
             conn,
@@ -127,8 +135,32 @@ impl Huds {
         }
     }
 
+    fn cards_are_managed(&self) -> bool {
+        !self.shared.has_toplevels.load(Ordering::Relaxed)
+    }
+
     /// A card has appeared: route the keyboard to it.
     fn take_keyboard(&self, wid: u32) -> Result<()> {
+        if self.cards_are_managed() {
+            if self
+                .windows
+                .lock()
+                .unwrap()
+                .get(&wid)
+                .is_some_and(|h| h.visibility == (Visibility::Shown { focusable: true }))
+            {
+                debug!("asking the window manager to focus the Quick Write card");
+                const FROM_PAGER: u32 = 2;
+                self.conn.send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    ClientMessageEvent::new(32, wid, self.active_window, [FROM_PAGER, 0, 0, 0, 0]),
+                )?;
+                self.conn.flush()?;
+            }
+            return Ok(());
+        }
         let deliver = match self.windows.lock().unwrap().get(&wid) {
             Some(h) if h.visibility == (Visibility::Shown { focusable: true }) => {
                 Arc::clone(&h.deliver)
@@ -199,7 +231,10 @@ impl Huds {
         (500..=520).contains(&width) && (580..=600).contains(&height)
     }
 
-    pub fn created(&self, wid: u32, client: u32, deliver: Deliver) {
+    pub fn created(&self, wid: u32, client: u32, pid: u32, deliver: Deliver) {
+        if pid > 0 {
+            self.shared.claude_pid.store(pid, Ordering::Relaxed);
+        }
         let hud = Hud {
             client,
             deliver,
@@ -278,6 +313,7 @@ impl Huds {
     pub fn unmapped(&self, wid: u32) {
         if let Some(hud) = self.windows.lock().unwrap().get_mut(&wid) {
             hud.visibility = Visibility::Hidden;
+            self.shared.card_open.store(false, Ordering::Relaxed);
         }
         if *self.focused.lock().unwrap() == Some(wid) {
             self.release_keyboard();
@@ -318,6 +354,8 @@ impl Huds {
         self.shared
             .card_wants_focus
             .store(focusable, Ordering::Relaxed);
+        self.shared.card_open.store(focusable, Ordering::Relaxed);
+        let managed = focusable && self.cards_are_managed();
         let run = || -> Result<()> {
             self.conn.change_window_attributes(
                 wid,
@@ -325,6 +363,14 @@ impl Huds {
             )?;
             if remap {
                 self.conn.unmap_window(wid)?;
+            }
+            self.conn.change_window_attributes(
+                wid,
+                &ChangeWindowAttributesAux::new().override_redirect(u32::from(!managed)),
+            )?;
+            if managed {
+                // Electron sets this to 0, which means "never focus this window on its own"
+                self.conn.delete_property(wid, self.user_time)?;
             }
             self.conn.change_property32(
                 PropMode::REPLACE,

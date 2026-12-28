@@ -179,6 +179,8 @@ pub struct SharedState {
     pub has_toplevels: AtomicBool,
     /// A Quick Write card was just shown and should get the keyboard
     pub card_wants_focus: AtomicBool,
+    /// A Quick Write card is on screen
+    pub card_open: AtomicBool,
     pub screen: RwLock<ScreenGeometry>,
     pub keymap_bits: RwLock<[u8; 32]>,
     pub modifier_mask: AtomicU16,
@@ -199,6 +201,7 @@ impl SharedState {
             pid_wanted: tokio::sync::Notify::new(),
             has_toplevels: AtomicBool::new(false),
             card_wants_focus: AtomicBool::new(false),
+            card_open: AtomicBool::new(false),
             screen: RwLock::new(ScreenGeometry::default()),
             keymap_bits: RwLock::new([0u8; 32]),
             modifier_mask: AtomicU16::new(0),
@@ -343,6 +346,12 @@ impl SharedState {
             if let Some(b) = bounds {
                 active.bounds = b;
             }
+            return;
+        }
+
+        if self.card_open.load(Ordering::Relaxed) && pid == self.claude_pid.load(Ordering::Relaxed)
+        {
+            // The card is typed into on behalf of the window underneath, which stays the target
             return;
         }
 

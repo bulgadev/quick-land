@@ -5,6 +5,8 @@ use std::process::Command;
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
+use crate::desktop;
+
 /// Keeps the dictation window from being tiled, focused or decorated.
 const NIRI_RULE: &str = r#"window-rule {
     match app-id="^quick-land-hud$"
@@ -113,7 +115,9 @@ pub async fn run_doctor() -> i32 {
     let has_toplevel = globals
         .iter()
         .any(|g| g == "zwlr_foreign_toplevel_manager_v1");
-    let has_dc = globals.iter().any(|g| g == "zwlr_data_control_manager_v1");
+    let has_dc = globals
+        .iter()
+        .any(|g| crate::data_control::INTERFACES.contains(&g.as_str()));
     let has_uinput = Path::new("/dev/uinput")
         .metadata()
         .map(|_| {
@@ -126,11 +130,18 @@ pub async fn run_doctor() -> i32 {
 
     if has_vk {
         ok("Key injection", "zwp_virtual_keyboard_manager_v1 supported");
+    } else if globals.iter().any(|g| g == "org_kde_kwin_fake_input") {
+        ok("Key injection", "allowed by KWin");
     } else if has_uinput {
-        ok(
+        ok("Key injection", "/dev/uinput writable");
+    } else if desktop::is_gnome() {
+        ok("Key injection", "through GNOME's remote control interface");
+    } else if desktop::is_kde() {
+        fail(
             "Key injection",
-            "/dev/uinput writable (fallback for compositors without virtual-keyboard-v1)",
+            "KWin hasn't allowed it yet, run: quick-land install-desktop",
         );
+        errors += 1;
     } else {
         fail(
             "Key injection",
@@ -140,30 +151,28 @@ pub async fn run_doctor() -> i32 {
     }
 
     if has_dc {
-        ok("Clipboard bridge", "zwlr_data_control_manager_v1 supported");
-    } else if command_exists("wl-copy") {
-        warn(
-            "Clipboard bridge",
-            "zwlr_data_control_manager_v1 unavailable; will fall back to wl-copy",
-        );
-        warnings += 1;
+        ok("Clipboard", "data control protocol supported");
+    } else if desktop::is_gnome() {
+        ok("Clipboard", "shared by GNOME");
     } else {
         warn(
-            "Clipboard bridge",
-            "neither zwlr_data_control_manager_v1 nor wl-copy found, install wl-clipboard",
+            "Clipboard",
+            "no data control protocol, pasting may not work",
         );
         warnings += 1;
     }
 
     if has_toplevel {
         ok(
-            "Active window (Wayland)",
+            "Active window",
             "zwlr_foreign_toplevel_manager_v1 supported",
         );
+    } else if desktop::is_gnome() || desktop::is_kde() {
+        ok("Active window", "through accessibility");
     } else {
         warn(
-            "Active window (Wayland)",
-            "zwlr_foreign_toplevel_manager_v1 unavailable; relying on AT-SPI2 focus tracking",
+            "Active window",
+            "zwlr_foreign_toplevel_manager_v1 unavailable, relying on accessibility",
         );
         warnings += 1;
     }
@@ -319,14 +328,6 @@ async fn check_atspi() -> anyhow::Result<String> {
         .body()
         .deserialize()?;
     Ok(addr)
-}
-
-fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 fn ok(label: &str, detail: &str) {

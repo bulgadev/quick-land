@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use crate::data_control;
 use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -15,19 +16,14 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
-use wayland_protocols_wlr::data_control::v1::client::{
-    zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
-    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-    zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
-    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
-};
+use wayland_protocols_plasma::fake_input::client::org_kde_kwin_fake_input::OrgKdeKwinFakeInput;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
 use crate::clipboard::{Format, FromWayland, Names};
-use crate::injector::UinputInjector;
+use crate::injector::{MutterInjector, UinputInjector};
 use crate::keymap::VIRTUAL_XKB_KEYMAP;
 use crate::state::{ScreenGeometry, SharedState, Waker, WlCmd};
 
@@ -40,7 +36,7 @@ struct ToplevelInfo {
     activated: bool,
 }
 
-struct WaylandApp {
+pub struct WaylandApp {
     shared: Arc<SharedState>,
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -53,18 +49,21 @@ struct WaylandApp {
     toplevel_manager: Option<ZwlrForeignToplevelManagerV1>,
     toplevels: HashMap<u32, ToplevelInfo>,
     next_serial: u32,
-    dc_manager: Option<ZwlrDataControlManagerV1>,
-    dc_device: Option<ZwlrDataControlDeviceV1>,
-    dc_source: Option<ZwlrDataControlSourceV1>,
-    clipboard: Vec<Format>,
+    dc_manager: Option<data_control::Manager>,
+    dc_device: Option<data_control::Device>,
+    pub dc_source: Option<data_control::Source>,
+    pub clipboard: Vec<Format>,
     /// MIME types announced so far for each live offer
-    offers: HashMap<ObjectId, Vec<String>>,
+    pub offers: HashMap<ObjectId, Vec<String>>,
     /// The clipboard contents of whichever other application owns it
-    current_offer: Option<ZwlrDataControlOfferV1>,
-    clip_tx: std::sync::mpsc::Sender<FromWayland>,
-    clip_wake: Arc<Waker>,
-    names: Names,
+    pub current_offer: Option<data_control::Offer>,
+    pub clip_tx: std::sync::mpsc::Sender<FromWayland>,
+    pub clip_wake: Arc<Waker>,
+    pub names: Names,
+    fake_input: Option<OrgKdeKwinFakeInput>,
     uinput: Option<UinputInjector>,
+    mutter: Option<MutterInjector>,
+    runtime: tokio::runtime::Handle,
     start: Instant,
 }
 
@@ -105,8 +104,8 @@ impl WaylandApp {
         let (Some(mgr), Some(seat)) = (&self.dc_manager, &self.seat) else {
             return;
         };
-        let dev = mgr.get_data_device(seat, qh, ());
-        info!("initialized Wayland zwlr_data_control_v1 clipboard bridge");
+        let dev = mgr.device(seat, qh);
+        info!("initialized Wayland clipboard bridge");
         self.dc_device = Some(dev);
     }
 
@@ -181,13 +180,17 @@ impl WaylandApp {
             return;
         }
 
-        // Lazy fallback to /dev/uinput on compositors without zwp_virtual_keyboard_v1 (GNOME, KDE, COSMIC)
-        if self.uinput.is_none() {
+        if let Some(fake) = &self.fake_input {
+            fake.keyboard_key(evdev_code.into(), pressed.into());
+            debug!(evdev_code, pressed, "injected key via KWin");
+            return;
+        }
+        if self.uinput.is_none() && self.mutter.is_none() {
             match UinputInjector::new() {
                 Ok(u) => self.uinput = Some(u),
                 Err(e) => {
-                    warn!(error = %e, "neither zwp_virtual_keyboard_v1 nor /dev/uinput is available for key injection");
-                    return;
+                    debug!(error = %e, "no /dev/uinput, trying GNOME");
+                    self.mutter = Some(MutterInjector::new(&self.runtime));
                 }
             }
         }
@@ -197,13 +200,15 @@ impl WaylandApp {
             } else {
                 debug!(evdev_code, pressed, "injected key via /dev/uinput");
             }
+        } else if let Some(m) = &self.mutter {
+            m.send_key(evdev_code, pressed);
         }
     }
 
     fn set_clipboard(&mut self, formats: Vec<Format>, qh: &QueueHandle<Self>) {
         self.clipboard = formats;
         if let (Some(mgr), Some(dev)) = (&self.dc_manager, &self.dc_device) {
-            let src = mgr.create_data_source(qh, ());
+            let src = mgr.source(qh);
             for f in &self.clipboard {
                 src.offer(f.name.clone());
             }
@@ -214,14 +219,14 @@ impl WaylandApp {
             }
             debug!(
                 formats = self.clipboard.len(),
-                "published clipboard via zwlr_data_control_v1"
+                "published clipboard to Wayland"
             );
         } else if let Some(text) = self
             .clipboard
             .iter()
             .find(|f| f.name.starts_with("text/plain"))
         {
-            // Fallback to `wl-copy` if compositor doesn't expose zwlr_data_control_v1
+            // Fallback to `wl-copy` if compositor doesn't have a data control protocol
             let bytes = Arc::clone(&text.data);
             std::thread::spawn(move || {
                 if let Ok(mut child) = std::process::Command::new("wl-copy")
@@ -291,14 +296,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandApp {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     info!("tracking active windows via zwlr_foreign_toplevel_manager_v1");
                 }
-                "zwlr_data_control_manager_v1" if state.dc_manager.is_none() => {
-                    let mgr = registry.bind::<ZwlrDataControlManagerV1, _, _>(
-                        name,
-                        version.min(2),
-                        qh,
-                        (),
+                "org_kde_kwin_fake_input" if version >= 4 => {
+                    // KWin only offers this to programs whose desktop file asks for it
+                    let fake: OrgKdeKwinFakeInput = registry.bind(name, 4, qh, ());
+                    fake.authenticate(
+                        "quick-land".into(),
+                        "Types what you dictate with Quick Write".into(),
                     );
-                    state.dc_manager = Some(mgr);
+                    info!("pressing keys through KWin");
+                    state.fake_input = Some(fake);
+                }
+                i if data_control::INTERFACES.contains(&i) && state.dc_manager.is_none() => {
+                    state.dc_manager =
+                        Some(data_control::Manager::bind(registry, name, i, version, qh));
+                    debug!(interface = i, "found clipboard protocol");
                     state.ensure_data_control_device(qh);
                 }
                 _ => {}
@@ -378,6 +389,18 @@ impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for WaylandApp {
         _: &mut Self,
         _: &ZwpVirtualKeyboardManagerV1,
         _: <ZwpVirtualKeyboardManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<OrgKdeKwinFakeInput, ()> for WaylandApp {
+    fn event(
+        _: &mut Self,
+        _: &OrgKdeKwinFakeInput,
+        _: <OrgKdeKwinFakeInput as Proxy>::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -497,119 +520,6 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WaylandApp {
     }
 }
 
-impl Dispatch<ZwlrDataControlManagerV1, ()> for WaylandApp {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlManagerV1,
-        _: <ZwlrDataControlManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<ZwlrDataControlDeviceV1, ()> for WaylandApp {
-    fn event(
-        state: &mut Self,
-        _: &ZwlrDataControlDeviceV1,
-        event: <ZwlrDataControlDeviceV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::Event;
-        match event {
-            Event::DataOffer { id } => {
-                state.offers.insert(id.id(), Vec::new());
-            }
-            Event::Selection { id } => {
-                if let Some(old) = state.current_offer.take() {
-                    old.destroy();
-                }
-                let msg = match id {
-                    Some(offer) => {
-                        let mimes = state.offers.remove(&offer.id()).unwrap_or_default();
-                        if mimes.contains(&state.names.own_mime) {
-                            offer.destroy();
-                            return;
-                        }
-                        state.current_offer = Some(offer);
-                        FromWayland::Offer(mimes)
-                    }
-                    None => FromWayland::Cleared,
-                };
-                let _ = state.clip_tx.send(msg);
-                state.clip_wake.wake();
-            }
-            Event::PrimarySelection { id: Some(offer) } => {
-                state.offers.remove(&offer.id());
-                offer.destroy();
-            }
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(WaylandApp, ZwlrDataControlDeviceV1, [
-        wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ())
-    ]);
-}
-
-impl Dispatch<ZwlrDataControlOfferV1, ()> for WaylandApp {
-    fn event(
-        state: &mut Self,
-        offer: &ZwlrDataControlOfferV1,
-        event: <ZwlrDataControlOfferV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::Event;
-        if let Event::Offer { mime_type } = event
-            && let Some(mimes) = state.offers.get_mut(&offer.id())
-        {
-            mimes.push(mime_type);
-        }
-    }
-}
-
-impl Dispatch<ZwlrDataControlSourceV1, ()> for WaylandApp {
-    fn event(
-        state: &mut Self,
-        src: &ZwlrDataControlSourceV1,
-        event: zwlr_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                let data = state
-                    .clipboard
-                    .iter()
-                    .find(|f| f.name == mime_type)
-                    .map(|f| Arc::clone(&f.data));
-                // A slow reader must not hold up key injection
-                std::thread::spawn(move || {
-                    if let Some(data) = data {
-                        let _ = std::fs::File::from(fd).write_all(&data);
-                    }
-                });
-            }
-            zwlr_data_control_source_v1::Event::Cancelled => {
-                if state.dc_source.as_ref().is_some_and(|s| s.id() == src.id()) {
-                    if let Some(old) = state.dc_source.take() {
-                        old.destroy();
-                    }
-                } else {
-                    src.destroy();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn create_keymap_memfd(bytes: &[u8]) -> Result<(OwnedFd, u32)> {
     let name = std::ffi::CString::new("quick-land-keymap").unwrap();
     let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
@@ -639,10 +549,11 @@ pub struct WaylandThread {
 /// Start the Wayland thread and wait until it knows what the compositor supports.
 pub fn spawn_wayland_thread(args: WaylandThread) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("quick-land-wl".into())
         .spawn(move || {
-            if let Err(e) = run_wayland_loop(args, ready_tx) {
+            if let Err(e) = run_wayland_loop(args, ready_tx, runtime) {
                 warn!(error = %e, "Wayland thread exited with error");
             }
         })
@@ -650,7 +561,11 @@ pub fn spawn_wayland_thread(args: WaylandThread) {
     let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(2));
 }
 
-fn run_wayland_loop(args: WaylandThread, ready: std::sync::mpsc::Sender<()>) -> Result<()> {
+fn run_wayland_loop(
+    args: WaylandThread,
+    ready: std::sync::mpsc::Sender<()>,
+    runtime: tokio::runtime::Handle,
+) -> Result<()> {
     let WaylandThread {
         shared,
         mut commands,
@@ -685,7 +600,10 @@ fn run_wayland_loop(args: WaylandThread, ready: std::sync::mpsc::Sender<()>) -> 
         clip_tx,
         clip_wake,
         names: Names::new(display_num),
+        fake_input: None,
         uinput: None,
+        mutter: None,
+        runtime,
         start: Instant::now(),
     };
 

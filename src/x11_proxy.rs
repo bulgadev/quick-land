@@ -203,6 +203,11 @@ async fn proxy_connection(
     huds: &Arc<Huds>,
     selection: [u8; 9],
 ) -> Result<()> {
+    let client_pid = client
+        .peer_cred()
+        .ok()
+        .and_then(|c| c.pid())
+        .map_or(0, |p| p as u32);
     let upstream = UnixStream::connect(upstream_path).await.with_context(|| {
         format!(
             "failed to connect to upstream XWayland {}",
@@ -509,6 +514,7 @@ async fn proxy_connection(
                         huds.created(
                             wid,
                             cid,
+                            client_pid,
                             Arc::new(move |pkt| to_client.synthetic_event(pkt)),
                         );
                         if let Some(patched) = patch_create_window_override_redirect(&full_pkt) {
