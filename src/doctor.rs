@@ -1,0 +1,292 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, QueueHandle};
+
+struct ProbeGlobals {
+    found: Vec<String>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ProbeGlobals {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global { interface, .. } = event {
+            state.found.push(interface);
+        }
+    }
+}
+
+pub async fn run_doctor() -> i32 {
+    println!("quick-land doctor, checking your Wayland environment\n");
+    let mut errors = 0;
+    let mut warnings = 0;
+
+    // 1. Wayland session
+    match std::env::var("WAYLAND_DISPLAY") {
+        Ok(d) if !d.is_empty() => ok("Wayland display", &format!("WAYLAND_DISPLAY={d}")),
+        _ => {
+            fail(
+                "Wayland display",
+                "WAYLAND_DISPLAY is not set (are you on Wayland?)",
+            );
+            errors += 1;
+        }
+    }
+
+    // 2. Claude Desktop binary
+    let claude_path = find_claude_desktop();
+    match &claude_path {
+        Some(p) => ok("Claude Desktop", p),
+        None => {
+            fail(
+                "Claude Desktop",
+                "claude-desktop not found in PATH or /usr/lib/claude-desktop/claude-desktop",
+            );
+            errors += 1;
+        }
+    }
+
+    // 3. evdev read access (/dev/input/event*)
+    let (readable, total) = count_readable_evdev();
+    if readable > 0 {
+        ok(
+            "Global key capture (evdev)",
+            &format!("{readable}/{total} input devices readable"),
+        );
+    } else {
+        fail(
+            "Global key capture (evdev)",
+            "no readable /dev/input/event* devices, run: sudo usermod -aG input $USER && re-login",
+        );
+        errors += 1;
+    }
+
+    // 4. Wayland protocols
+    let globals = probe_wayland_globals();
+    let has_vk = globals
+        .iter()
+        .any(|g| g == "zwp_virtual_keyboard_manager_v1");
+    let has_toplevel = globals
+        .iter()
+        .any(|g| g == "zwlr_foreign_toplevel_manager_v1");
+    let has_dc = globals.iter().any(|g| g == "zwlr_data_control_manager_v1");
+    let has_uinput = Path::new("/dev/uinput")
+        .metadata()
+        .map(|_| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/uinput")
+                .is_ok()
+        })
+        .unwrap_or(false);
+
+    if has_vk {
+        ok("Key injection", "zwp_virtual_keyboard_manager_v1 supported");
+    } else if has_uinput {
+        ok(
+            "Key injection",
+            "/dev/uinput writable (fallback for compositors without virtual-keyboard-v1)",
+        );
+    } else {
+        fail(
+            "Key injection",
+            "neither zwp_virtual_keyboard_manager_v1 nor writable /dev/uinput found",
+        );
+        errors += 1;
+    }
+
+    if has_dc {
+        ok("Clipboard bridge", "zwlr_data_control_manager_v1 supported");
+    } else if command_exists("wl-copy") {
+        warn(
+            "Clipboard bridge",
+            "zwlr_data_control_manager_v1 unavailable; will fall back to wl-copy",
+        );
+        warnings += 1;
+    } else {
+        warn(
+            "Clipboard bridge",
+            "neither zwlr_data_control_manager_v1 nor wl-copy found, install wl-clipboard",
+        );
+        warnings += 1;
+    }
+
+    if has_toplevel {
+        ok(
+            "Active window (Wayland)",
+            "zwlr_foreign_toplevel_manager_v1 supported",
+        );
+    } else {
+        warn(
+            "Active window (Wayland)",
+            "zwlr_foreign_toplevel_manager_v1 unavailable; relying on AT-SPI2 focus tracking",
+        );
+        warnings += 1;
+    }
+
+    // 5. AT-SPI2 bus
+    match check_atspi().await {
+        Ok(addr) => ok("AT-SPI2 accessibility bus", &addr),
+        Err(e) => {
+            fail(
+                "AT-SPI2 accessibility bus",
+                &format!("unreachable ({e}), Quick Write needs AT-SPI2 to read text fields"),
+            );
+            errors += 1;
+        }
+    }
+
+    // 6. toolkit-accessibility gsetting
+    if let Ok(out) = Command::new("gsettings")
+        .args([
+            "get",
+            "org.gnome.desktop.interface",
+            "toolkit-accessibility",
+        ])
+        .output()
+    {
+        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if val == "true" {
+            ok("GTK/Electron accessibility", "toolkit-accessibility = true");
+        } else {
+            warn(
+                "GTK/Electron accessibility",
+                "toolkit-accessibility is false, run: gsettings set org.gnome.desktop.interface toolkit-accessibility true",
+            );
+            warnings += 1;
+        }
+    }
+
+    // 7. /tmp/.X11-unix writable
+    let x11_dir = Path::new("/tmp/.X11-unix");
+    let x11_ok = x11_dir.exists()
+        && x11_dir
+            .metadata()
+            .map(|m| (m.permissions().mode() & 0o222) != 0)
+            .unwrap_or(false);
+    if x11_ok {
+        ok("Virtual X11 socket dir", "/tmp/.X11-unix is writable");
+    } else {
+        warn(
+            "Virtual X11 socket dir",
+            "/tmp/.X11-unix may not be writable",
+        );
+        warnings += 1;
+    }
+
+    println!();
+    if errors == 0 && warnings == 0 {
+        println!(
+            "\x1b[32mAll checks passed!\x1b[0m Run `quick-land run` to launch Claude Desktop with Quick Write on Wayland."
+        );
+        0
+    } else if errors == 0 {
+        println!(
+            "\x1b[33mReady with {warnings} warning(s).\x1b[0m Run `quick-land run` to launch Claude Desktop."
+        );
+        0
+    } else {
+        println!(
+            "\x1b[31m{errors} check(s) failed\x1b[0m ({warnings} warning(s)). Fix the items marked [FAIL] above."
+        );
+        1
+    }
+}
+
+pub fn find_claude_desktop() -> Option<String> {
+    for candidate in [
+        "/usr/bin/claude-desktop",
+        "/usr/local/bin/claude-desktop",
+        "/usr/lib/claude-desktop/claude-desktop",
+    ] {
+        if Path::new(candidate).exists() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Ok(out) = Command::new("which").arg("claude-desktop").output()
+        && out.status.success()
+    {
+        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn count_readable_evdev() -> (usize, usize) {
+    let Ok(rd) = std::fs::read_dir("/dev/input") else {
+        return (0, 0);
+    };
+    let mut readable = 0;
+    let mut total = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with("event"))
+        {
+            total += 1;
+            if std::fs::File::open(&p).is_ok() {
+                readable += 1;
+            }
+        }
+    }
+    (readable, total)
+}
+
+fn probe_wayland_globals() -> Vec<String> {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return vec![];
+    };
+    let mut queue = conn.new_event_queue::<ProbeGlobals>();
+    let qh = queue.handle();
+    let mut state = ProbeGlobals { found: Vec::new() };
+    conn.display().get_registry(&qh, ());
+    let _ = queue.roundtrip(&mut state);
+    state.found
+}
+
+async fn check_atspi() -> anyhow::Result<String> {
+    let conn = zbus::Connection::session().await?;
+    let addr: String = conn
+        .call_method(
+            Some("org.a11y.Bus"),
+            "/org/a11y/bus",
+            Some("org.a11y.Bus"),
+            "GetAddress",
+            &(),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    Ok(addr)
+}
+
+fn command_exists(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn ok(label: &str, detail: &str) {
+    println!("  \x1b[32m[ OK ]\x1b[0m {label}: {detail}");
+}
+
+fn warn(label: &str, detail: &str) {
+    println!("  \x1b[33m[WARN]\x1b[0m {label}: {detail}");
+}
+
+fn fail(label: &str, detail: &str) {
+    println!("  \x1b[31m[FAIL]\x1b[0m {label}: {detail}");
+}

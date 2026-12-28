@@ -1,0 +1,30 @@
+[package]
+name = "quick-land"
+version = "0.1.0"
+edition = "2024"
+description = "Run Claude Desktop's Quick Write (Dictate anywhere) on Wayland, with no patches to the app"
+license = "MIT"
+repository = "https://github.com/bulgadev/quick-land"
+rust-version = "1.88"
+readme = "README.md"
+keywords = ["wayland", "claude", "quick-write", "dictation", "x11-bridge"]
+categories = ["command-line-utilities", "os::linux-apis"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+evdev = { version = "0.12", features = ["tokio"] }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", features = ["xfixes"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+lto = "thin"
+strip = true
